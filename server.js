@@ -68,11 +68,43 @@ const aiModel = genAI.getGenerativeModel({
    Supabase DB helpers
 ───────────────────────────────────────── */
 async function readData() {
-  const [{ data: expenses }, { data: gifts }] = await Promise.all([
+  const [
+    { data: expenses, error: expErr },
+    { data: gifts, error: giftErr }
+  ] = await Promise.all([
     supabase.from('expenses').select('*').order('date', { ascending: false }),
     supabase.from('gifts').select('*')
   ]);
+  if (expErr) throw new Error(expErr.message);
+  if (giftErr) throw new Error(giftErr.message);
   return { expenses: expenses || [], gifts: gifts || [] };
+}
+
+let lastDbPingAt = 0;
+let lastDbOk = null;
+const DB_PING_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
+
+/** Ping Supabase lightweight query so free-tier DB does not auto-pause after 7 days. */
+async function pingDatabase(force = false) {
+  const now = Date.now();
+  if (!force && lastDbOk === true && (now - lastDbPingAt) < DB_PING_INTERVAL_MS) {
+    return { ok: true, cached: true };
+  }
+  try {
+    const { error } = await supabase.from('expenses').select('id').limit(1);
+    lastDbPingAt = Date.now();
+    lastDbOk = !error;
+    if (error) {
+      console.warn('⚠️ Supabase keep-alive failed:', error.message);
+      return { ok: false, error: error.message };
+    }
+    return { ok: true, cached: false };
+  } catch (e) {
+    lastDbPingAt = Date.now();
+    lastDbOk = false;
+    console.warn('⚠️ Supabase keep-alive error:', e.message);
+    return { ok: false, error: e.message };
+  }
 }
 
 function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2); }
@@ -210,8 +242,13 @@ app.delete('/api/gifts/:id', async (req, res) => {
   res.json({ ok: true });
 });
 
-/* ── Health check (Render needs this to keep alive) ── */
-app.get('/health', (req, res) => res.json({ status: 'ok', ts: Date.now() }));
+/* ── Health check (Render + external monitors use this to keep server & DB alive) ── */
+app.get('/health', async (req, res) => {
+  const forceDb = req.query.db === '1';
+  const db = await pingDatabase(forceDb);
+  const status = db.ok ? 200 : 503;
+  res.status(status).json({ status: db.ok ? 'ok' : 'degraded', db: db.ok ? 'ok' : db.error, ts: Date.now() });
+});
 
 /* ── Telegram Webhook endpoint ── */
 app.post('/webhook', (req, res) => {
@@ -518,16 +555,11 @@ app.listen(PORT, async () => {
 
     /* ── Keep-alive: Supabase ping כל 5 ימים ──
        Supabase Free Tier נרדם אחרי 7 ימים.
-       אנחנו מעירים אותו כל 5 ימים עם SELECT 1.  */
+       אנחנו מעירים אותו כל 5 ימים עם SELECT 1 (וגם בכל /health). */
     const FIVE_DAYS = 5 * 24 * 60 * 60 * 1000;
     setInterval(async () => {
-      try {
-        const { error } = await supabase.from('expenses').select('id').limit(1);
-        if (error) console.warn('⚠️ Supabase keep-alive failed:', error.message);
-        else console.log('💓 Supabase keep-alive ping — OK');
-      } catch (e) {
-        console.warn('⚠️ Supabase keep-alive error:', e.message);
-      }
+      const res = await pingDatabase(true);
+      if (res.ok) console.log('💓 Supabase keep-alive ping — OK');
     }, FIVE_DAYS);
 
     /* ── Keep-alive: Render self-ping כל 10 דקות ──
